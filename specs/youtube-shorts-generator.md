@@ -37,6 +37,7 @@ Este sistema automatiza a geração de YouTube Shorts a partir de vídeos longos
 │  • Orquestra etapas do pipeline                                      │
 │  • Mantém estado e histórico de jobs                                 │
 │  • Notifica progresso e resultado via chat                           │
+│  • Abre YouTube Studio no browser e faz upload dos Shorts            │
 └───────┬──────────────────┬──────────────────────────────────────────┘
         │                  │
         │ HTTP calls        │ HTTP calls (inferência local)
@@ -52,6 +53,13 @@ Este sistema automatiza a geração de YouTube Shorts a partir de vídeos longos
 │  /ffmpeg     │   │  • gerar títulos   │
 │  /concatenate│   │  • gerar desc.     │
 └──────┬───────┘   └────────────────────┘
+       │
+       │ browser automation (Playwright)
+       ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│               YOUTUBE STUDIO (browser)                               │
+│  Upload do .mp4 + título + descrição + hashtags → Short publicado   │
+└─────────────────────────────────────────────────────────────────────┘
        │
        │ arquivos processados
        ▼
@@ -77,8 +85,8 @@ Parâmetros opcionais:
 - `--count N`: número de Shorts a gerar (padrão: 3)
 - `--lang`: idioma do vídeo para transcrição (padrão: auto-detect)
 - `--style`: estilo de legenda — `classic | karaoke | highlight | word` (padrão: `highlight`)
-- `--min-duration`: duração mínima do clipe em segundos (padrão: 30)
-- `--max-duration`: duração máxima do clipe em segundos (padrão: 58)
+- `--min-duration`: duração mínima do clipe em segundos (padrão: 15)
+- `--max-duration`: duração máxima do clipe em segundos (padrão: 30)
 
 ---
 
@@ -151,7 +159,7 @@ gs://BUCKET_NAME/el_ra_off/transcriptions/VIDEO_ID.json
 
 #### 3.1 — Prompt de Pontuação Viral
 
-OpenClaw envia para o Ollama o texto da transcrição dividido em janelas deslizantes de 30–60 segundos, solicitando pontuação por segmento:
+OpenClaw envia para o Ollama o texto da transcrição dividido em janelas deslizantes de 15–30 segundos, solicitando pontuação por segmento:
 
 ```python
 PROMPT_SCORE_TEMPLATE = """
@@ -320,28 +328,108 @@ O SRT de cada segmento é gerado re-indexando os timestamps relativos ao início
 
 ---
 
-### Etapa 7 — Notificação e Entrega
+### Etapa 7 — Upload para o YouTube via OpenClaw Browser
 
-**Responsável:** OpenClaw
+**Responsável:** OpenClaw (browser automation skill)
+**Ferramenta:** Playwright / browser skill nativo do OpenClaw
 
-Após todos os Shorts serem gerados, OpenClaw envia ao usuário via chat:
+O OpenClaw abre o YouTube Studio no browser e faz o upload de cada Short automaticamente, usando a conta autenticada do canal @el_ra_off.
+
+#### 7.1 — Fluxo de Upload (por Short)
+
+```python
+async def upload_short_to_youtube(short: dict, metadata: dict) -> str:
+    """
+    Usa o browser skill do OpenClaw para fazer upload de um Short
+    diretamente no YouTube Studio via automação de browser.
+    Retorna o URL do Short publicado.
+    """
+    browser = await openclaw.browser.launch(headless=True)
+    page    = await browser.new_page()
+
+    # 1. Abre o YouTube Studio já autenticado (cookies persistidos no perfil)
+    await page.goto("https://studio.youtube.com")
+    await page.wait_for_selector("#upload-icon", timeout=15000)
+
+    # 2. Clica em "Criar" → "Fazer upload de vídeos"
+    await page.click("#upload-icon")
+    await page.wait_for_selector("input[type='file']")
+
+    # 3. Seleciona o arquivo local do Short
+    local_path = await download_from_cloud(short["final_url"])
+    await page.set_input_files("input[type='file']", local_path)
+
+    # 4. Aguarda o upload iniciar e preenche os metadados
+    await page.wait_for_selector("#title-textarea", timeout=30000)
+    await page.fill("#title-textarea", metadata["title"])
+    await page.fill("#description-textarea",
+                    metadata["description"] + "\n\n" + " ".join(metadata["hashtags"]))
+
+    # 5. Marca como "Feito para crianças: Não"
+    await page.click("tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT']")
+
+    # 6. Avança pelo wizard (3 etapas: Detalhes → Elementos → Verificações → Visibilidade)
+    for _ in range(3):
+        await page.click("#next-button")
+        await page.wait_for_timeout(1500)
+
+    # 7. Define visibilidade como "Público" e publica
+    await page.click("tp-yt-paper-radio-button[name='PUBLIC']")
+    await page.click("#done-button")
+
+    # 8. Aguarda confirmação e extrai o URL do Short publicado
+    await page.wait_for_selector(".video-url-fadeable", timeout=60000)
+    short_url = await page.get_attribute(".video-url-fadeable a", "href")
+
+    await browser.close()
+    return short_url
+```
+
+#### 7.2 — Autenticação Persistida
+
+O OpenClaw usa um perfil de browser com cookies persistidos para manter a sessão do canal autenticada entre execuções. O perfil é armazenado em volume Docker protegido:
+
+```yaml
+# docker-compose.yaml
+openclaw:
+  volumes:
+    - openclaw_browser_profile:/app/browser-profile  # cookies da sessão YouTube
+```
+
+No primeiro uso, o OpenClaw abre o browser em modo **não-headless** para o usuário fazer login manual. Após o login, os cookies são salvos e reutilizados.
+
+```python
+# Primeiro uso: autenticação manual
+async def authenticate_youtube_once():
+    browser = await openclaw.browser.launch(headless=False)  # visível para login
+    page    = await browser.new_page()
+    await page.goto("https://studio.youtube.com")
+    # Usuário faz login normalmente
+    input("Pressione ENTER após concluir o login no browser...")
+    await browser.close()
+    # Cookies são salvos automaticamente no perfil persistido
+```
+
+#### 7.3 — Notificação Final
+
+Após todos os uploads, OpenClaw envia ao usuário:
 
 ```
-✅ 3 Shorts gerados com sucesso para o vídeo VIDEO_ID!
+✅ 3 Shorts publicados no canal @el_ra_off!
 
-📹 Short 1 (00:45–01:23) — Score: 91
-   Título: "🔥 Como fazer X em 30 segundos"
-   📥 https://storage.googleapis.com/.../short_1_captioned.mp4
+📹 Short 1 (00:12–00:27) — Score: 91
+   Título: "🔥 Como fazer X em 15 segundos"
+   🔗 https://youtube.com/shorts/XXXXXXXXX
 
-📹 Short 2 (05:10–05:52) — Score: 85
+📹 Short 2 (05:10–05:28) — Score: 85
    Título: "😱 Esse truque ninguém te contou"
-   📥 https://storage.googleapis.com/.../short_2_captioned.mp4
+   🔗 https://youtube.com/shorts/XXXXXXXXX
 
-📹 Short 3 (12:33–13:10) — Score: 78
-   Título: "⚡ Resultado em 37 segundos"
-   📥 https://storage.googleapis.com/.../short_3_captioned.mp4
+📹 Short 3 (12:33–12:50) — Score: 78
+   Título: "⚡ Resultado em 17 segundos"
+   🔗 https://youtube.com/shorts/XXXXXXXXX
 
-⏱ Tempo total: 8m 42s
+⏱ Tempo total: 9m 14s
 ```
 
 ---
@@ -400,7 +488,7 @@ async def transcribe_video(video_url: str, language: str = "pt") -> dict:
         return resp.json()
 
 
-async def score_segments_with_ollama(segments: list, max_duration: int = 58) -> list:
+async def score_segments_with_ollama(segments: list, max_duration: int = 30) -> list:
     """Usa Ollama para pontuar os segmentos por potencial viral."""
     # Agrupa segmentos em janelas de max_duration segundos
     windows = _create_windows(segments, max_duration)
@@ -548,8 +636,8 @@ def segments_to_srt(segments: list, offset: float = 0.0) -> str:
 # ── Skill entry point (chamado pelo OpenClaw) ──────────────────────────────────
 
 async def handle_shorts_command(youtube_url: str, count: int = 3, lang: str = "pt",
-                                 style: str = "highlight", min_dur: int = 30,
-                                 max_dur: int = 58) -> str:
+                                 style: str = "highlight", min_dur: int = 15,
+                                 max_dur: int = 30) -> str:
     """
     Entry point principal da skill.
     Retorna mensagem de resultado para o usuário.
@@ -600,13 +688,71 @@ async def handle_shorts_command(youtube_url: str, count: int = 3, lang: str = "p
             "url":      final_url
         })
 
-    lines = [f"✅ {len(results)} Short(s) gerados para o vídeo `{video_id}`!\n"]
+        yield f"📤 Fazendo upload do Short {idx} para o YouTube..."
+        youtube_url = await upload_short_to_youtube(
+            local_path=await download_from_cloud(final_url),
+            title=metadata["title"],
+            description=metadata["description"] + "\n\n" + " ".join(metadata["hashtags"])
+        )
+
+        results.append({
+            "index":       idx,
+            "start":       seg["start"],
+            "end":         seg["end"],
+            "score":       seg["score"],
+            "title":       metadata["title"],
+            "storage_url": final_url,
+            "youtube_url": youtube_url
+        })
+
+    lines = [f"✅ {len(results)} Short(s) publicados no canal @el_ra_off!\n"]
     for r in results:
         ts = f"{int(r['start']//60):02d}:{int(r['start']%60):02d}–{int(r['end']//60):02d}:{int(r['end']%60):02d}"
         lines.append(f"📹 Short {r['index']} ({ts}) — Score: {r['score']}")
         lines.append(f"   Título: {r['title']}")
-        lines.append(f"   📥 {r['url']}\n")
+        lines.append(f"   🔗 {r['youtube_url']}\n")
     return "\n".join(lines)
+
+
+async def upload_short_to_youtube(local_path: str, title: str, description: str) -> str:
+    """Usa o browser skill do OpenClaw para fazer upload no YouTube Studio."""
+    browser = await openclaw.browser.launch(
+        headless=True,
+        user_data_dir="/app/browser-profile"  # perfil com cookies persistidos
+    )
+    page = await browser.new_page()
+
+    await page.goto("https://studio.youtube.com")
+    await page.wait_for_selector("#upload-icon", timeout=15000)
+    await page.click("#upload-icon")
+    await page.wait_for_selector("input[type='file']")
+    await page.set_input_files("input[type='file']", local_path)
+
+    await page.wait_for_selector("#title-textarea", timeout=30000)
+    await page.fill("#title-textarea", title)
+    await page.fill("#description-textarea", description)
+    await page.click("tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT']")
+
+    for _ in range(3):  # Detalhes → Elementos → Verificações
+        await page.click("#next-button")
+        await page.wait_for_timeout(1500)
+
+    await page.click("tp-yt-paper-radio-button[name='PUBLIC']")
+    await page.click("#done-button")
+    await page.wait_for_selector(".video-url-fadeable", timeout=120000)
+
+    short_url = await page.get_attribute(".video-url-fadeable a", "href")
+    await browser.close()
+    return short_url
+
+
+async def download_from_cloud(cloud_url: str) -> str:
+    """Baixa arquivo do Cloud Storage para /tmp e retorna o path local."""
+    import subprocess, os
+    filename = cloud_url.split("/")[-1]
+    local    = f"/tmp/{filename}"
+    subprocess.run(["gsutil", "cp", cloud_url, local], check=True)
+    return local
 ```
 
 ---
@@ -652,10 +798,10 @@ skills:
         enum: [classic, karaoke, highlight, word]
       min_duration:
         type: integer
-        default: 30
+        default: 15
       max_duration:
         type: integer
-        default: 58
+        default: 30
 
 toolkit:
   base_url: "http://localhost:8080"
@@ -663,11 +809,20 @@ toolkit:
   timeout: 600
   cloud_bucket: "${GCS_BUCKET}"
 
+browser:
+  engine: playwright
+  headless: true
+  profile_dir: "/app/browser-profile"  # cookies persistidos da sessão YouTube
+  allowed_domains:
+    - studio.youtube.com
+    - accounts.google.com
+
 security:
   sandbox: docker
   allowed_commands:
     - yt-dlp
     - ffprobe
+    - gsutil
 ```
 
 ---
@@ -755,11 +910,13 @@ services:
       - ./openclaw-skills:/app/skills
       - ./openclaw-skills/config.yaml:/app/config.yaml
       - openclaw_data:/app/data
+      - openclaw_browser:/app/browser-profile  # sessão YouTube autenticada
 
 volumes:
   toolkit_tmp:
   ollama_models:
   openclaw_data:
+  openclaw_browser:
 ```
 
 ---
@@ -781,7 +938,7 @@ Segmentos ranqueados (top-N com score ≥ 60)
     ├──── Para cada segmento selecionado:
     │
     ▼ /v1/ffmpeg/compose (toolkit — extração)
-Clipe MP4 (duração: 30–58s)
+Clipe MP4 (duração: 15–30s)
     │
     ▼ /v1/ffmpeg/compose (toolkit — reformatação 9:16)
 Clipe Vertical 1080×1920
@@ -792,8 +949,14 @@ Metadados (título, descrição, hashtags)
     ▼ /v1/video/caption (toolkit — legendas highlight)
 Short Final com Legendas (.mp4)
     │
+    ▼ /v1/video/caption (toolkit — legendas highlight)
+Short Final com Legendas (.mp4)
+    │
+    ▼ OpenClaw browser automation (YouTube Studio)
+Upload do Short → URL público do Short
+    │
     ▼ OpenClaw (notificação via chat)
-Mensagem com links de download + metadados
+Mensagem com links do YouTube + metadados
 ```
 
 ---
@@ -802,7 +965,7 @@ Mensagem com links de download + metadados
 
 | Critério | Requisito |
 |---|---|
-| Duração | 30–58 segundos |
+| Duração | 15–30 segundos |
 | Resolução | 1080×1920 (9:16) |
 | Frame rate | 30 fps |
 | Áudio | AAC, sem silêncios > 3s |
@@ -816,9 +979,8 @@ Mensagem com links de download + metadados
 
 | Feature | Prioridade | Descrição |
 |---|---|---|
-| Upload automático para YouTube | Alta | Usar YouTube Data API v3 para publicar Shorts diretamente |
-| Agendamento | Alta | Fila de processamento de novos vídeos detectados via RSS feed do canal |
-| Thumbnail automática | Média | Extrair keyframe de maior energia visual para thumbnail |
-| A/B de títulos | Média | Gerar 3 variações de título e publicar para teste |
-| Tradução multilíngue | Baixa | Gerar versões em inglês e espanhol automaticamente |
-| Dashboard web | Baixa | Interface para visualizar e aprovar Shorts antes de publicar |
+| Agendamento via RSS | Alta | Detectar novos vídeos no canal via RSS feed e processar automaticamente |
+| Thumbnail automática | Média | Extrair keyframe de maior energia visual e usá-lo como thumbnail no upload |
+| A/B de títulos | Média | Gerar 3 variações de título e publicar para teste A/B |
+| Tradução multilíngue | Baixa | Gerar versões legendadas em inglês e espanhol automaticamente |
+| Dashboard web | Baixa | Interface para revisar e aprovar Shorts antes do upload |

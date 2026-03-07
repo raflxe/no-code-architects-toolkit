@@ -13,8 +13,8 @@
     "shorts_count": 3,
     "language": "pt",
     "caption_style": "highlight",
-    "min_duration_seconds": 30,
-    "max_duration_seconds": 58,
+    "min_duration_seconds": 15,
+    "max_duration_seconds": 30,
     "min_viral_score": 60,
     "output_resolution": "1080x1920",
     "output_fps": 30,
@@ -188,12 +188,43 @@
       }
     },
     {
+      "id": "youtube_upload",
+      "name": "Upload para YouTube via browser",
+      "executor": "openclaw-browser",
+      "engine": "playwright",
+      "target_url": "https://studio.youtube.com",
+      "profile_dir": "/app/browser-profile",
+      "headless": true,
+      "foreach": "{{steps.add_captions.output}}",
+      "actions": [
+        { "action": "goto",       "url": "https://studio.youtube.com" },
+        { "action": "click",      "selector": "#upload-icon" },
+        { "action": "upload",     "selector": "input[type='file']", "file": "{{short.local_path}}" },
+        { "action": "fill",       "selector": "#title-textarea",       "value": "{{metadata.title}}" },
+        { "action": "fill",       "selector": "#description-textarea", "value": "{{metadata.description_with_hashtags}}" },
+        { "action": "click",      "selector": "tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT']" },
+        { "action": "click",      "selector": "#next-button" },
+        { "action": "wait",       "ms": 1500 },
+        { "action": "click",      "selector": "#next-button" },
+        { "action": "wait",       "ms": 1500 },
+        { "action": "click",      "selector": "#next-button" },
+        { "action": "wait",       "ms": 1500 },
+        { "action": "click",      "selector": "tp-yt-paper-radio-button[name='PUBLIC']" },
+        { "action": "click",      "selector": "#done-button" },
+        { "action": "wait_for",   "selector": ".video-url-fadeable", "timeout": 120000 },
+        { "action": "extract",    "selector": ".video-url-fadeable a", "attribute": "href", "into": "youtube_url" }
+      ],
+      "output": {
+        "youtube_url": "string (URL pública do Short publicado)"
+      }
+    },
+    {
       "id": "notify",
       "name": "Notificação via OpenClaw",
       "executor": "openclaw",
       "action": "send_message",
       "input": {
-        "results": "{{steps.add_captions.output}}",
+        "results": "{{steps.youtube_upload.output}}",
         "metadata": "{{steps.generate_metadata.output}}",
         "scores": "{{steps.score_segments.output.selected_segments}}"
       }
@@ -205,8 +236,8 @@
     "on_failure": "notify_user_with_error"
   },
   "quality_requirements": {
-    "min_duration_seconds": 30,
-    "max_duration_seconds": 58,
+    "min_duration_seconds": 15,
+    "max_duration_seconds": 30,
     "resolution": "1080x1920",
     "fps": 30,
     "audio_codec": "aac",
@@ -215,12 +246,6 @@
     "hook_within_first_n_seconds": 3
   },
   "future_extensions": [
-    {
-      "id": "youtube_upload",
-      "name": "Upload automático para YouTube",
-      "priority": "high",
-      "api": "YouTube Data API v3"
-    },
     {
       "id": "rss_scheduling",
       "name": "Agendamento via RSS feed do canal",
