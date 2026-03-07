@@ -1,0 +1,240 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "name": "youtube-shorts-generator",
+  "version": "1.0.0",
+  "description": "Pipeline para gerar YouTube Shorts a partir de vídeos longos do canal @el_ra_off",
+  "channel": "https://www.youtube.com/@el_ra_off",
+  "stack": {
+    "media_processing": "no-code-architects-toolkit",
+    "agent_orchestration": "openclaw",
+    "llm_inference": "ollama"
+  },
+  "defaults": {
+    "shorts_count": 3,
+    "language": "pt",
+    "caption_style": "highlight",
+    "min_duration_seconds": 30,
+    "max_duration_seconds": 58,
+    "min_viral_score": 60,
+    "output_resolution": "1080x1920",
+    "output_fps": 30,
+    "ollama_model": "llama3.1:8b",
+    "ollama_context_window": 65536,
+    "ollama_temperature": 0.3
+  },
+  "steps": [
+    {
+      "id": "download",
+      "name": "Download do vídeo",
+      "executor": "openclaw-shell",
+      "tool": "yt-dlp",
+      "input": {
+        "url": "{{youtube_url}}",
+        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]",
+        "output": "/tmp/source_{{video_id}}.mp4"
+      },
+      "output": {
+        "local_path": "/tmp/source_{{video_id}}.mp4",
+        "cloud_url": "{{cloud_bucket}}/source/{{video_id}}.mp4"
+      }
+    },
+    {
+      "id": "transcribe",
+      "name": "Transcrição com timestamps",
+      "executor": "no-code-architects-toolkit",
+      "endpoint": "POST /v1/media/transcribe",
+      "input": {
+        "url": "{{steps.download.output.cloud_url}}",
+        "language": "{{language}}",
+        "response_type": "segments",
+        "word_timestamps": true
+      },
+      "output": {
+        "segments": "array of {start, end, text, words[]}",
+        "duration": "float",
+        "language": "string"
+      }
+    },
+    {
+      "id": "score_segments",
+      "name": "Pontuação viral com Ollama",
+      "executor": "ollama",
+      "endpoint": "POST /api/chat",
+      "model": "{{ollama_model}}",
+      "input": {
+        "segments": "{{steps.transcribe.output.segments}}",
+        "max_window_duration": "{{max_duration_seconds}}"
+      },
+      "output": {
+        "ranked_segments": "array of {start, end, score, hook, reason}"
+      },
+      "filter": {
+        "min_score": "{{min_viral_score}}",
+        "min_duration": "{{min_duration_seconds}}",
+        "max_duration": "{{max_duration_seconds}}",
+        "no_overlap": true
+      },
+      "select_top": "{{shorts_count}}"
+    },
+    {
+      "id": "generate_metadata",
+      "name": "Geração de metadados com Ollama",
+      "executor": "ollama",
+      "endpoint": "POST /api/chat",
+      "model": "{{ollama_model}}",
+      "input": {
+        "segment_text": "{{segment.text}}",
+        "channel": "@el_ra_off"
+      },
+      "output": {
+        "title": "string (max 60 chars)",
+        "description": "string (max 150 chars)",
+        "hashtags": "array of strings including #Shorts"
+      },
+      "foreach": "{{steps.score_segments.output.selected_segments}}"
+    },
+    {
+      "id": "extract_clip",
+      "name": "Extração do clipe",
+      "executor": "no-code-architects-toolkit",
+      "endpoint": "POST /v1/ffmpeg/compose",
+      "foreach": "{{steps.score_segments.output.selected_segments}}",
+      "input": {
+        "inputs": [
+          {
+            "url": "{{steps.download.output.cloud_url}}",
+            "options": {
+              "ss": "{{segment.start}}",
+              "to": "{{segment.end}}"
+            }
+          }
+        ],
+        "outputs": [
+          {
+            "url": "{{cloud_bucket}}/clips/{{video_id}}_clip_{{index}}.mp4",
+            "options": {
+              "c:v": "libx264",
+              "c:a": "aac",
+              "preset": "fast"
+            }
+          }
+        ]
+      },
+      "output": {
+        "clip_url": "{{cloud_bucket}}/clips/{{video_id}}_clip_{{index}}.mp4"
+      }
+    },
+    {
+      "id": "reformat_vertical",
+      "name": "Reformatação 9:16 (1080x1920)",
+      "executor": "no-code-architects-toolkit",
+      "endpoint": "POST /v1/ffmpeg/compose",
+      "foreach": "{{steps.extract_clip.output}}",
+      "skip_if": "{{clip.is_already_vertical}}",
+      "input": {
+        "inputs": [
+          {
+            "url": "{{clip.url}}"
+          }
+        ],
+        "global_options": {
+          "filter_complex": "[0:v]scale=1920:1080,boxblur=20:5[bg];[0:v]scale=-1:1080[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,crop=1080:1920:(iw-1080)/2:(ih-1920)/2[v]",
+          "map": ["[v]", "0:a"]
+        },
+        "outputs": [
+          {
+            "url": "{{cloud_bucket}}/vertical/{{video_id}}_short_{{index}}.mp4",
+            "options": {
+              "c:v": "libx264",
+              "c:a": "aac",
+              "preset": "fast",
+              "crf": "23",
+              "r": "30"
+            }
+          }
+        ]
+      },
+      "output": {
+        "vertical_url": "{{cloud_bucket}}/vertical/{{video_id}}_short_{{index}}.mp4"
+      }
+    },
+    {
+      "id": "add_captions",
+      "name": "Legendas estilizadas",
+      "executor": "no-code-architects-toolkit",
+      "endpoint": "POST /v1/video/caption",
+      "foreach": "{{steps.reformat_vertical.output}}",
+      "input": {
+        "video_url": "{{short.vertical_url}}",
+        "captions": "{{short.srt_content}}",
+        "settings": {
+          "font_family": "Montserrat",
+          "font_size": 22,
+          "bold": true,
+          "italic": false,
+          "style": "{{caption_style}}",
+          "position": "bottom-center",
+          "color": "#FFFFFF",
+          "outline_color": "#000000",
+          "outline_width": 3,
+          "word_color": "#FFD700",
+          "all_caps": true,
+          "max_words_per_line": 4
+        },
+        "output_url": "{{cloud_bucket}}/shorts/{{video_id}}_short_{{index}}_captioned.mp4"
+      },
+      "output": {
+        "final_url": "{{cloud_bucket}}/shorts/{{video_id}}_short_{{index}}_captioned.mp4"
+      }
+    },
+    {
+      "id": "notify",
+      "name": "Notificação via OpenClaw",
+      "executor": "openclaw",
+      "action": "send_message",
+      "input": {
+        "results": "{{steps.add_captions.output}}",
+        "metadata": "{{steps.generate_metadata.output}}",
+        "scores": "{{steps.score_segments.output.selected_segments}}"
+      }
+    }
+  ],
+  "error_handling": {
+    "retry_attempts": 3,
+    "retry_backoff_seconds": [2, 4, 8],
+    "on_failure": "notify_user_with_error"
+  },
+  "quality_requirements": {
+    "min_duration_seconds": 30,
+    "max_duration_seconds": 58,
+    "resolution": "1080x1920",
+    "fps": 30,
+    "audio_codec": "aac",
+    "video_codec": "libx264",
+    "captions_required": true,
+    "hook_within_first_n_seconds": 3
+  },
+  "future_extensions": [
+    {
+      "id": "youtube_upload",
+      "name": "Upload automático para YouTube",
+      "priority": "high",
+      "api": "YouTube Data API v3"
+    },
+    {
+      "id": "rss_scheduling",
+      "name": "Agendamento via RSS feed do canal",
+      "priority": "high"
+    },
+    {
+      "id": "auto_thumbnail",
+      "name": "Thumbnail automática via keyframe",
+      "priority": "medium"
+    },
+    {
+      "id": "multilingual",
+      "name": "Tradução multilíngue (EN, ES)",
+      "priority": "low"
+    }
+  ]
+}
