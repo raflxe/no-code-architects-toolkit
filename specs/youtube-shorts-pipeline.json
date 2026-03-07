@@ -1,13 +1,27 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema",
   "name": "youtube-shorts-generator",
-  "version": "1.0.0",
-  "description": "Pipeline para gerar YouTube Shorts a partir de vídeos longos do canal @el_ra_off",
+  "version": "2.0.0",
+  "description": "Pipeline local ARM64 para gerar YouTube Shorts do canal @el_ra_off",
   "channel": "https://www.youtube.com/@el_ra_off",
+  "target_arch": "arm64",
+  "execution": "local",
   "stack": {
-    "media_processing": "no-code-architects-toolkit",
-    "agent_orchestration": "openclaw",
-    "llm_inference": "ollama"
+    "download":           "yt-dlp (ARM native binary)",
+    "transcription":      "no-code-architects-toolkit (Docker ARM64) + Whisper base",
+    "llm_inference":      "ollama (ARM native, Metal GPU on Apple Silicon)",
+    "video_editing":      "davinci-resolve (native ARM app, Python Scripting API)",
+    "agent_orchestration":"openclaw (Docker ARM64)",
+    "youtube_upload":     "openclaw browser automation (Playwright headless)"
+  },
+  "local_storage": {
+    "base": "~/el_ra_off",
+    "source":         "~/el_ra_off/source/",
+    "transcriptions": "~/el_ra_off/transcriptions/",
+    "clips":          "~/el_ra_off/clips/",
+    "projects":       "~/el_ra_off/projects/",
+    "shorts":         "~/el_ra_off/shorts/",
+    "logs":           "~/el_ra_off/logs/"
   },
   "defaults": {
     "shorts_count": 3,
@@ -18,9 +32,16 @@
     "min_viral_score": 60,
     "output_resolution": "1080x1920",
     "output_fps": 30,
+    "video_codec": "H.264",
+    "video_encoder": "VideoToolbox",
+    "audio_codec": "AAC",
+    "audio_sample_rate": 48000,
     "ollama_model": "llama3.1:8b",
     "ollama_context_window": 65536,
-    "ollama_temperature": 0.3
+    "ollama_temperature": 0.3,
+    "resolve_grade_preset": "cinematic",
+    "whisper_model": "base",
+    "whisper_compute_type": "int8"
   },
   "steps": [
     {
@@ -28,39 +49,47 @@
       "name": "Download do vídeo",
       "executor": "openclaw-shell",
       "tool": "yt-dlp",
+      "arch_notes": "ARM native binary, usa hardware network stack",
       "input": {
         "url": "{{youtube_url}}",
         "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]",
-        "output": "/tmp/source_{{video_id}}.mp4"
+        "merge_output_format": "mp4",
+        "concurrent_fragments": 4,
+        "output": "~/el_ra_off/source/{{video_id}}.mp4"
       },
+      "skip_if": "file_exists(~/el_ra_off/source/{{video_id}}.mp4)",
       "output": {
-        "local_path": "/tmp/source_{{video_id}}.mp4",
-        "cloud_url": "{{cloud_bucket}}/source/{{video_id}}.mp4"
+        "local_path": "~/el_ra_off/source/{{video_id}}.mp4"
       }
     },
     {
       "id": "transcribe",
-      "name": "Transcrição com timestamps",
+      "name": "Transcrição com Whisper (ARM Docker)",
       "executor": "no-code-architects-toolkit",
       "endpoint": "POST /v1/media/transcribe",
+      "arch_notes": "Docker linux/arm64; Whisper base com compute_type=int8 para ARM",
       "input": {
-        "url": "{{steps.download.output.cloud_url}}",
+        "url": "file://~/el_ra_off/source/{{video_id}}.mp4",
         "language": "{{language}}",
         "response_type": "segments",
-        "word_timestamps": true
+        "word_timestamps": true,
+        "model": "base",
+        "compute_type": "int8"
       },
       "output": {
         "segments": "array of {start, end, text, words[]}",
         "duration": "float",
-        "language": "string"
+        "language": "string",
+        "saved_to": "~/el_ra_off/transcriptions/{{video_id}}.json"
       }
     },
     {
       "id": "score_segments",
-      "name": "Pontuação viral com Ollama",
+      "name": "Pontuação viral com Ollama (Metal GPU)",
       "executor": "ollama",
       "endpoint": "POST /api/chat",
       "model": "{{ollama_model}}",
+      "arch_notes": "Ollama usa Metal GPU automaticamente em Apple Silicon",
       "input": {
         "segments": "{{steps.transcribe.output.segments}}",
         "max_window_duration": "{{max_duration_seconds}}"
@@ -87,132 +116,76 @@
         "channel": "@el_ra_off"
       },
       "output": {
-        "title": "string (max 60 chars)",
+        "title": "string (max 60 chars com emoji)",
         "description": "string (max 150 chars)",
         "hashtags": "array of strings including #Shorts"
       },
       "foreach": "{{steps.score_segments.output.selected_segments}}"
     },
     {
-      "id": "extract_clip",
-      "name": "Extração do clipe",
-      "executor": "no-code-architects-toolkit",
-      "endpoint": "POST /v1/ffmpeg/compose",
+      "id": "davinci_resolve_edit",
+      "name": "Edição completa no DaVinci Resolve (ARM native)",
+      "executor": "openclaw-shell",
+      "tool": "python3 /app/skills/resolve_editor.py",
+      "arch_notes": "DaVinci Resolve native ARM app; VideoToolbox para encode H.264 hardware",
+      "requires": "DaVinci Resolve aberto com scripting habilitado",
       "foreach": "{{steps.score_segments.output.selected_segments}}",
       "input": {
-        "inputs": [
-          {
-            "url": "{{steps.download.output.cloud_url}}",
-            "options": {
-              "ss": "{{segment.start}}",
-              "to": "{{segment.end}}"
-            }
-          }
-        ],
-        "outputs": [
-          {
-            "url": "{{cloud_bucket}}/clips/{{video_id}}_clip_{{index}}.mp4",
-            "options": {
-              "c:v": "libx264",
-              "c:a": "aac",
-              "preset": "fast"
-            }
-          }
-        ]
+        "source_path":   "~/el_ra_off/source/{{video_id}}.mp4",
+        "start_sec":     "{{segment.start}}",
+        "end_sec":       "{{segment.end}}",
+        "srt_path":      "~/el_ra_off/clips/{{video_id}}_short_{{index}}.srt",
+        "output_path":   "~/el_ra_off/shorts/{{video_id}}_short_{{index}}.mp4",
+        "title":         "{{metadata.title}}",
+        "grade_preset":  "{{resolve_grade_preset}}"
+      },
+      "resolve_operations": [
+        "import_media",
+        "create_timeline_1080x1920_30fps",
+        "add_clip_with_in_out_points",
+        "auto_reframe_9_16",
+        "apply_color_grade_preset",
+        "import_srt_subtitle_track",
+        "add_to_render_queue",
+        "render_h264_videotoolbox",
+        "wait_for_render_complete"
+      ],
+      "grade_presets": {
+        "cinematic": "Frio, contraste moderado — vlogs e tutoriais",
+        "warm":      "Tons quentes — lifestyle e viagens",
+        "vibrant":   "Alto contraste, cores vivas — gaming e highlights",
+        "none":      "Sem grade — cor original"
       },
       "output": {
-        "clip_url": "{{cloud_bucket}}/clips/{{video_id}}_clip_{{index}}.mp4"
-      }
-    },
-    {
-      "id": "reformat_vertical",
-      "name": "Reformatação 9:16 (1080x1920)",
-      "executor": "no-code-architects-toolkit",
-      "endpoint": "POST /v1/ffmpeg/compose",
-      "foreach": "{{steps.extract_clip.output}}",
-      "skip_if": "{{clip.is_already_vertical}}",
-      "input": {
-        "inputs": [
-          {
-            "url": "{{clip.url}}"
-          }
-        ],
-        "global_options": {
-          "filter_complex": "[0:v]scale=1920:1080,boxblur=20:5[bg];[0:v]scale=-1:1080[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,crop=1080:1920:(iw-1080)/2:(ih-1920)/2[v]",
-          "map": ["[v]", "0:a"]
-        },
-        "outputs": [
-          {
-            "url": "{{cloud_bucket}}/vertical/{{video_id}}_short_{{index}}.mp4",
-            "options": {
-              "c:v": "libx264",
-              "c:a": "aac",
-              "preset": "fast",
-              "crf": "23",
-              "r": "30"
-            }
-          }
-        ]
-      },
-      "output": {
-        "vertical_url": "{{cloud_bucket}}/vertical/{{video_id}}_short_{{index}}.mp4"
-      }
-    },
-    {
-      "id": "add_captions",
-      "name": "Legendas estilizadas",
-      "executor": "no-code-architects-toolkit",
-      "endpoint": "POST /v1/video/caption",
-      "foreach": "{{steps.reformat_vertical.output}}",
-      "input": {
-        "video_url": "{{short.vertical_url}}",
-        "captions": "{{short.srt_content}}",
-        "settings": {
-          "font_family": "Montserrat",
-          "font_size": 22,
-          "bold": true,
-          "italic": false,
-          "style": "{{caption_style}}",
-          "position": "bottom-center",
-          "color": "#FFFFFF",
-          "outline_color": "#000000",
-          "outline_width": 3,
-          "word_color": "#FFD700",
-          "all_caps": true,
-          "max_words_per_line": 4
-        },
-        "output_url": "{{cloud_bucket}}/shorts/{{video_id}}_short_{{index}}_captioned.mp4"
-      },
-      "output": {
-        "final_url": "{{cloud_bucket}}/shorts/{{video_id}}_short_{{index}}_captioned.mp4"
+        "rendered_path": "~/el_ra_off/shorts/{{video_id}}_short_{{index}}.mp4"
       }
     },
     {
       "id": "youtube_upload",
-      "name": "Upload para YouTube via browser",
+      "name": "Upload para YouTube via OpenClaw browser",
       "executor": "openclaw-browser",
       "engine": "playwright",
       "target_url": "https://studio.youtube.com",
       "profile_dir": "/app/browser-profile",
       "headless": true,
-      "foreach": "{{steps.add_captions.output}}",
+      "foreach": "{{steps.davinci_resolve_edit.output}}",
       "actions": [
-        { "action": "goto",       "url": "https://studio.youtube.com" },
-        { "action": "click",      "selector": "#upload-icon" },
-        { "action": "upload",     "selector": "input[type='file']", "file": "{{short.local_path}}" },
-        { "action": "fill",       "selector": "#title-textarea",       "value": "{{metadata.title}}" },
-        { "action": "fill",       "selector": "#description-textarea", "value": "{{metadata.description_with_hashtags}}" },
-        { "action": "click",      "selector": "tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT']" },
-        { "action": "click",      "selector": "#next-button" },
-        { "action": "wait",       "ms": 1500 },
-        { "action": "click",      "selector": "#next-button" },
-        { "action": "wait",       "ms": 1500 },
-        { "action": "click",      "selector": "#next-button" },
-        { "action": "wait",       "ms": 1500 },
-        { "action": "click",      "selector": "tp-yt-paper-radio-button[name='PUBLIC']" },
-        { "action": "click",      "selector": "#done-button" },
-        { "action": "wait_for",   "selector": ".video-url-fadeable", "timeout": 120000 },
-        { "action": "extract",    "selector": ".video-url-fadeable a", "attribute": "href", "into": "youtube_url" }
+        { "action": "goto",      "url": "https://studio.youtube.com" },
+        { "action": "click",     "selector": "#upload-icon" },
+        { "action": "upload",    "selector": "input[type='file']", "file": "{{short.rendered_path}}" },
+        { "action": "fill",      "selector": "#title-textarea",       "value": "{{metadata.title}}" },
+        { "action": "fill",      "selector": "#description-textarea", "value": "{{metadata.description_with_hashtags}}" },
+        { "action": "click",     "selector": "tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT']" },
+        { "action": "click",     "selector": "#next-button" },
+        { "action": "wait",      "ms": 1500 },
+        { "action": "click",     "selector": "#next-button" },
+        { "action": "wait",      "ms": 1500 },
+        { "action": "click",     "selector": "#next-button" },
+        { "action": "wait",      "ms": 1500 },
+        { "action": "click",     "selector": "tp-yt-paper-radio-button[name='PUBLIC']" },
+        { "action": "click",     "selector": "#done-button" },
+        { "action": "wait_for",  "selector": ".video-url-fadeable", "timeout": 120000 },
+        { "action": "extract",   "selector": ".video-url-fadeable a", "attribute": "href", "into": "youtube_url" }
       ],
       "output": {
         "youtube_url": "string (URL pública do Short publicado)"
@@ -224,25 +197,41 @@
       "executor": "openclaw",
       "action": "send_message",
       "input": {
-        "results": "{{steps.youtube_upload.output}}",
-        "metadata": "{{steps.generate_metadata.output}}",
-        "scores": "{{steps.score_segments.output.selected_segments}}"
+        "results":   "{{steps.youtube_upload.output}}",
+        "metadata":  "{{steps.generate_metadata.output}}",
+        "scores":    "{{steps.score_segments.output.selected_segments}}",
+        "grade":     "{{resolve_grade_preset}}",
+        "local_dir": "~/el_ra_off/shorts/"
       }
     }
   ],
+  "arm64_optimizations": {
+    "ollama": "Metal GPU automático em Apple Silicon — sem configuração",
+    "whisper": "compute_type=int8 — 50% menos RAM, qualidade preservada",
+    "davinci_resolve": "VideoToolbox hardware encoder (H.264/H.265) — render rápido sem GPU dedicada",
+    "yt_dlp": "--concurrent-fragments 4 para download paralelo",
+    "docker": "platform: linux/arm64 em todos os serviços — sem emulação Rosetta",
+    "gunicorn": "2 workers para preservar RAM (Whisper já é multi-thread)"
+  },
   "error_handling": {
     "retry_attempts": 3,
     "retry_backoff_seconds": [2, 4, 8],
-    "on_failure": "notify_user_with_error"
+    "on_resolve_not_running": "notify_user_to_open_resolve",
+    "on_upload_auth_expired": "trigger_authenticate_youtube_once",
+    "on_failure": "notify_user_with_error_and_local_path"
   },
   "quality_requirements": {
     "min_duration_seconds": 15,
     "max_duration_seconds": 30,
     "resolution": "1080x1920",
     "fps": 30,
-    "audio_codec": "aac",
-    "video_codec": "libx264",
+    "video_codec": "H.264",
+    "video_encoder": "VideoToolbox (ARM hardware)",
+    "audio_codec": "AAC",
+    "audio_sample_rate": 48000,
+    "color_grade": "preset via DaVinci Resolve",
     "captions_required": true,
+    "captions_source": "SRT importado como trilha no Resolve",
     "hook_within_first_n_seconds": 3
   },
   "future_extensions": [
@@ -253,12 +242,17 @@
     },
     {
       "id": "auto_thumbnail",
-      "name": "Thumbnail automática via keyframe",
+      "name": "Thumbnail automática via DaVinci Resolve Fusion",
       "priority": "medium"
     },
     {
       "id": "multilingual",
       "name": "Tradução multilíngue (EN, ES)",
+      "priority": "low"
+    },
+    {
+      "id": "local_dashboard",
+      "name": "Dashboard web local para aprovação antes do upload",
       "priority": "low"
     }
   ]
